@@ -92,6 +92,17 @@ fn load(c: &AtomicU64) -> u64 {
     c.load(Ordering::Relaxed)
 }
 
+/// Raw counters for in-test arm verification (no printing):
+/// (arena allocs, arena frees, rowmaps uploads, rowmaps frees).
+pub fn counts() -> (u64, u64, u64, u64) {
+    (
+        load(&ARENA_ALLOC_N),
+        load(&ARENA_FREE_N),
+        load(&ROWMAPS_UP_N),
+        load(&ROWMAPS_FREE_N),
+    )
+}
+
 /// One-line-per-row funnel table on stderr (µs). Call after the step.
 pub fn report() {
     eprintln!(
