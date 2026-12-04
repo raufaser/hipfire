@@ -20,6 +20,7 @@
 //! symmetric by construction; activations are N(0, 1) F32.
 
 use rdna_compute::{DType, Gpu};
+use rdna_compute::moe_grouped_qt49_a8::repack_planes;
 use std::time::Instant;
 
 macro_rules! p {
@@ -257,8 +258,10 @@ fn main() {
         for p in 0..2 {
             let k = projs[p].2;
             let g = build_qt49(m, k, &mut wrng);
+            let mut rp = vec![0u8; g.len()];
+            repack_planes(&g, &mut rp);
             for slot in wp[p].iter_mut() {
-                let t = gpu.upload_raw(&g, &[g.len()]).unwrap();
+                let t = gpu.upload_raw(&rp, &[rp.len()]).unwrap();
                 slot.extend_from_slice(&(t.buf.as_ptr() as u64).to_le_bytes());
                 wt.push(t);
             }
@@ -288,26 +291,38 @@ fn main() {
             )
             .unwrap();
 
-        // Product twin through the product hook (flag on, attested, exact tuple).
+        // Product twin through the product grouped launcher (flag on,
+        // attested, exact tuple): it binds the EXPERT-M1 twin internally and
+        // counts the binding. Only the gate/up tuple (k == 2304) binds; the
+        // down projection runs the grouped entry in both arms.
+        let binds_twin = k == 2304;
         let y_twin = gpu.zeros(&[bound, m], DType::F32).unwrap();
         rdna_compute::moe_grouped_qt49_a8::expert_m1_qt49::reset_bound();
         let launch_twin = |gpu: &mut Gpu, set: usize| {
-            assert!(
-                gpu.m1_qt49_bind(
-                    &ptr_t[p][set % NSET],
-                    &tiles_t,
-                    &offsets,
-                    &sorted_t,
-                    xq8,
-                    &y_twin,
-                    m,
-                    k,
-                    1,
-                    bound,
-                    x_rows,
-                )
-                .unwrap(),
-                "the decode tuple must bind the twin"
+            let before = rdna_compute::moe_grouped_qt49_a8::expert_m1_qt49::bound_count();
+            gpu.gemm_mq3g256v2_moe_grouped_a8_sym(
+                &ptr_t[p][set % NSET],
+                &tiles_t,
+                &offsets,
+                &sorted_t,
+                xq8,
+                &y_twin,
+                m,
+                k,
+                1,
+                bound,
+                x_rows,
+                2,
+                1,
+            )
+            .unwrap();
+            let bound = rdna_compute::moe_grouped_qt49_a8::expert_m1_qt49::bound_count();
+            // The gate/up tuple binds the twin once per launch; the down
+            // projection never binds (grouped entry in both arms).
+            assert_eq!(
+                bound,
+                before + if binds_twin { 1 } else { 0 },
+                "twin-arm bind count"
             );
         };
         for i in 0..warm {
@@ -326,24 +341,25 @@ fn main() {
         let twin_med = median(&mut batch);
         let yv_twin = gpu.download_f32(&y_twin).unwrap();
         let h_twin = fnv_rows(&yv_twin, m_total, m);
-        // Every timed launch bound the twin exactly once (warm + measured).
-        // Counts reset per projection above, so each arm expects only its own.
-        let n_launch = warm + reps.max(3) * 8;
-        let want = if p == 0 {
-            [n_launch as u64, 0]
-        } else {
-            [0, n_launch as u64]
-        };
+        // Every timed twin-arm launch bound the twin exactly once (warm +
+        // measured); the down projection never binds (grouped entry both arms).
+        let n_launch = (warm + reps.max(3) * 8) as u64;
+        let want = if binds_twin { n_launch } else { 0 };
         assert_eq!(
-            rdna_compute::moe_grouped_qt49_a8::expert_m1_qt49::bound_counts(),
+            rdna_compute::moe_grouped_qt49_a8::expert_m1_qt49::bound_count(),
             want,
-            "every launch must bind the twin exactly once"
+            "twin-arm bind count"
         );
 
-        // Incumbent grouped entry at the same shape.
+        // Incumbent grouped entry at the same shape, launched raw (the
+        // product launcher would bind the twin on the gate/up tuple,
+        // making the comparison vacuous).
         let y_inc = gpu.zeros(&[bound, m], DType::F32).unwrap();
+        let inc_sym = rdna_compute::moe_grouped_qt49_a8::symbol_a8_gfx11(2, 1).unwrap();
         let launch_inc = |gpu: &mut Gpu, set: usize| {
-            gpu.gemm_mq3g256v2_moe_grouped_a8_sym(
+            launch_raw_grouped(
+                gpu,
+                inc_sym,
                 &ptr_t[p][set % NSET],
                 &tiles_t,
                 &offsets,
@@ -355,10 +371,8 @@ fn main() {
                 1,
                 bound,
                 x_rows,
-                2,
-                1,
-            )
-            .unwrap();
+                e_n,
+            );
         };
         for i in 0..warm {
             launch_inc(&mut gpu, i % NSET);
@@ -453,8 +467,8 @@ fn main() {
         // Negative controls: every planted entry must differ from the product twin.
         // Poison Y so the p5 control (pad stores omitted) is live: with a
         // zeroed Y, omitted pads would still read back as zero.
-        for plant in 1u8..=7 {
-            let sym = rdna_compute::moe_grouped_qt49_a8::expert_m1_qt49::symbol(k, plant).unwrap();
+        for plant in 1u8..=10 {
+            let sym = rdna_compute::moe_grouped_qt49_a8::expert_m1_qt49::symbol(plant).unwrap();
             let y_p = gpu
                 .upload_f32(&vec![1.0f32; bound * m], &[bound, m])
                 .unwrap();
@@ -492,6 +506,63 @@ fn main() {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Raw launch of a grouped W3A8 entry symbol (the incumbent arm of the
+/// twin comparison): same 12-arg ABI as the M1 twin, the gfx11 module.
+#[allow(clippy::too_many_arguments)]
+fn launch_raw_grouped(
+    gpu: &mut Gpu,
+    func: &'static str,
+    expert_weight_ptrs: &rdna_compute::GpuTensor,
+    expert_tile_ids: &rdna_compute::GpuTensor,
+    expert_offsets: &rdna_compute::GpuTensor,
+    sorted_slot_index: &rdna_compute::GpuTensor,
+    xq: *mut std::ffi::c_void,
+    y_grouped: &rdna_compute::GpuTensor,
+    m: usize,
+    k: usize,
+    x_row_div: usize,
+    m_total: usize,
+    x_src_rows: usize,
+    n_experts: usize,
+) {
+    let ep = expert_weight_ptrs.buf.as_ptr();
+    let tp = expert_tile_ids.buf.as_ptr();
+    let op = expert_offsets.buf.as_ptr();
+    let sp = sorted_slot_index.buf.as_ptr();
+    let yp = y_grouped.buf.as_ptr();
+    let nev = n_experts as i32;
+    let (mv, kv, dv, mt, xs) = (
+        m as i32,
+        k as i32,
+        x_row_div as i32,
+        m_total as i32,
+        x_src_rows as i32,
+    );
+    let mut b = hip_bridge::KernargBlob::new();
+    b.push_ptr(ep);
+    b.push_ptr(tp);
+    b.push_ptr(op);
+    b.push_ptr(sp);
+    b.push_ptr(xq);
+    b.push_ptr(yp);
+    b.push_i32(mv);
+    b.push_i32(kv);
+    b.push_i32(dv);
+    b.push_i32(mt);
+    b.push_i32(xs);
+    b.push_i32(nev);
+    let mut v = b.into_vec();
+    let grid = [(m / (64 * 1)) as u32, (m_total / 16) as u32, 1];
+    gpu.ensure_kernel_public(
+        rdna_compute::moe_grouped_qt49_a8::A8_GFX11_MODULE,
+        rdna_compute::moe_grouped_qt49_a8::A8_GFX11_SRC,
+        func,
+    )
+    .unwrap();
+    gpu.launch_kernel_blob(func, grid, [128, 1, 1], 0, v.as_mut_slice())
+        .unwrap();
+}
+
 fn launch_raw_plant(
     gpu: &mut Gpu,
     func: &'static str,
