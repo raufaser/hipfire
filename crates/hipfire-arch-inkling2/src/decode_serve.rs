@@ -169,6 +169,9 @@ pub enum EagerReason {
     ArenaRefused(String),
     /// An earlier capture or graph launch of this load failed.
     Sticky(String),
+    /// The admitted frozen body on the eager branch (C1 lever,
+    /// `HIPFIRE_INK_FROZEN_EAGER=1`): refused rows keep the incumbent.
+    Frozen,
     /// Lab, exact gfx1151 owned route: the frozen eager warm token of a bucket (committed normally). It
     /// resolves every lazily built module and scratch the plan sink needs before the first owned collection
     /// of the bucket; there is no PM4 tape and hence no R warm token on Halo.
@@ -183,6 +186,7 @@ impl std::fmt::Display for EagerReason {
             Self::Ineligible(r) => write!(f, "not admitted: {r}"),
             Self::ArenaRefused(r) => write!(f, "decode arena refused: {r}"),
             Self::Sticky(r) => write!(f, "sticky eager: {r}"),
+            Self::Frozen => write!(f, "frozen body on the eager branch (C1)"),
             #[cfg(feature = "lab")]
             Self::OwnedWarm => write!(f, "halo owned route: frozen eager warm token"),
         }
@@ -799,6 +803,17 @@ impl DecodeServe {
         logits: &mut Vec<f32>,
         why: EagerReason,
     ) -> Result<(), String> {
+        // C1: the admitted frozen body on the eager branch (opt-in until the
+        // ABBA + KLD gate promotes it; refused rows keep the stock body, the
+        // fail-closed default, and a frozen error propagates, never falls
+        // back mid-step onto partially advanced state).
+        if frozen_eager_enabled() && admit_row(bundle, gpu).is_ok() {
+            crate::decode_step::forward_decode_frozen(bundle, gpu, token_id, pos, logits)?;
+            self.announce("eager-frozen (admitted row)");
+            self.counts.eager += 1;
+            self.last = Some(ServeRoute::Eager(EagerReason::Frozen));
+            return Ok(());
+        }
         self.announce(&format!("eager ({why})"));
         *logits = forward_decode_gpu(bundle, gpu, token_id, pos)?;
         self.counts.eager += 1;
@@ -1016,6 +1031,14 @@ impl DecodeServe {
 
 /// The static admitted row: everything but the per-step flags and the
 /// foreign-capture state.
+/// C1 lever: `HIPFIRE_INK_FROZEN_EAGER=1` runs the admitted frozen body on
+/// the eager branch instead of the stock blocked decode. Opt-in until the
+/// ABBA + KLD gate promotes it to the default; unset keeps the incumbent.
+fn frozen_eager_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HIPFIRE_INK_FROZEN_EAGER").as_deref() == Ok("1"))
+}
+
 pub fn admit_row(bundle: &Inkling2Bundle, gpu: &Gpu) -> Result<(), String> {
     let cfg = &bundle.config;
     let gfx1201 = gpu.arch_caps.is_gfx1201();
