@@ -71,6 +71,9 @@ required-features = ["lab"]
 name = "moe_grouped_qt48_gfx11_oracle"
 required-features = ["lab"]
 [[example]]
+name = "moe_grouped_qt48_gfx11_planes_oracle"
+required-features = ["lab"]
+[[example]]
 name = "moe_grouped_qt48_m1_oracle"
 required-features = ["lab"]
 [[example]]
