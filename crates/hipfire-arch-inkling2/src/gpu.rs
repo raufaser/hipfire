@@ -1272,7 +1272,7 @@ fn xts_route_capability(
         expert_symmetric_layers: experts,
         symmetric_layers: cert.symmetric_layers(),
         unembed_symmetric: cert.unembed_symmetric,
-        body_qt: cert.body_qt,
+        body_qt: cert.layers.first().map(|l| l.gate_up_qt).unwrap_or(44),
         awq_sidecars: cert.awq_sidecars,
         down_k_logical: cert.down_k_logical,
         down_k_physical: cert.down_k_physical,

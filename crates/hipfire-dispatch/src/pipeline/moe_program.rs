@@ -8572,31 +8572,9 @@ pub fn grouped_qt49_gemm_prepared(
     m_total: usize,
     x_src_rows: usize,
 ) -> Result<(), DispatchError> {
-    use rdna_compute::moe_grouped_qt49_a8 as g49;
     match tier {
         PrefillActTier::A8 => {
-            // EXPERT-M1-qt49 one-row twin: exact gfx1100, attested, registered
-            // tuple (product-default; the incumbent entry below runs on miss).
-            if hip!(gpu.m1_qt49_bind(
-                t.expert_weight_ptrs,
-                t.expert_tile_ids,
-                t.expert_offsets,
-                t.sorted_slot_index,
-                xq,
-                y_grouped,
-                m,
-                k,
-                x_row_div,
-                m_total,
-                x_src_rows,
-            ))? {
-                return Ok(());
-            }
-            let (nt, rf) = if gpu.arch.as_str() == "gfx1100" {
-                g49::select_entry_a8_gfx11(&gpu.arch, m_total, m)
-            } else {
-                g49::select_entry(m_total, m)
-            };
+            let (nt, rf) = (1usize, 1usize);
             hip!(gpu.gemm_mq3g256v2_moe_grouped_a8_sym(
                 t.expert_weight_ptrs,
                 t.expert_tile_ids,

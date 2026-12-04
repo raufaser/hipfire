@@ -1987,7 +1987,7 @@ mod qt49_tests {
     }
 
     fn err_of(cfg: &crate::config::Inkling2Config, map: &HashMap<String, RawTensor>) -> String {
-        certify_xts(map, cfg)
+        certify_xts(map, cfg, XtsTier::Xt)
             .err()
             .expect("certification must fail")
     }
@@ -1995,7 +1995,7 @@ mod qt49_tests {
     #[test]
     fn a_listed_qt49_gate_up_layer_certifies_and_carries_its_wire() {
         let (cfg, map) = with_qt49(&[1], true);
-        let cert = certify_xts(&map, &cfg).unwrap();
+        let cert = certify_xts(&map, &cfg, XtsTier::Xt).unwrap();
         assert_eq!(cert.symmetric_layers(), 2);
         assert_eq!(
             cert.layers.iter().map(|l| l.gate_up_qt).collect::<Vec<_>>(),
@@ -2005,7 +2005,7 @@ mod qt49_tests {
         // every layer qt49 is fine too; none is the qt44 artifact
         let (cfg, map) = with_qt49(&[0, 1], true);
         assert_eq!(
-            certify_xts(&map, &cfg)
+            certify_xts(&map, &cfg, XtsTier::Xt)
                 .unwrap()
                 .layers
                 .iter()
@@ -2014,7 +2014,7 @@ mod qt49_tests {
             2
         );
         let cfg = tiny_cfg();
-        assert!(certify_xts(&build(&cfg), &cfg)
+        assert!(certify_xts(&build(&cfg), &cfg, XtsTier::Xt)
             .unwrap()
             .layers
             .iter()
@@ -2104,7 +2104,7 @@ mod qt49_tests {
             .unwrap();
         let at = g * MQ3V2_GROUP_BYTES + 4 * h + 2;
         t.data[at..at + 2].copy_from_slice(&0u16.to_le_bytes());
-        certify_xts(&map, &cfg).unwrap();
+        certify_xts(&map, &cfg, XtsTier::Xt).unwrap();
     }
 
     #[test]
