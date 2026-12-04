@@ -65,10 +65,16 @@ fn abba_step() {
         "INK_ABBA_ARM must be stock|frozen, got {arm}"
     );
     if arm == "frozen" {
+        assert_ne!(
+            std::env::var("HIPFIRE_INK_FROZEN_EAGER").as_deref(),
+            Ok("0"),
+            "the frozen arm needs HIPFIRE_INK_FROZEN_EAGER=1 or unset (product default on gfx1100)"
+        );
+    } else {
         assert_eq!(
             std::env::var("HIPFIRE_INK_FROZEN_EAGER").as_deref(),
-            Ok("1"),
-            "the frozen arm needs HIPFIRE_INK_FROZEN_EAGER=1"
+            Ok("0"),
+            "the stock arm needs HIPFIRE_INK_FROZEN_EAGER=0 (frozen is product-default on gfx1100)"
         );
     }
     let mut gpu = Gpu::init().expect("gpu");

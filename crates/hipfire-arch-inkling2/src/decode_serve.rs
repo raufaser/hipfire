@@ -169,8 +169,8 @@ pub enum EagerReason {
     ArenaRefused(String),
     /// An earlier capture or graph launch of this load failed.
     Sticky(String),
-    /// The admitted frozen body on the eager branch (C1 lever,
-    /// `HIPFIRE_INK_FROZEN_EAGER=1`): refused rows keep the incumbent.
+    /// The admitted frozen body on the eager branch (C1 lever, product
+    /// default on exact gfx1100): refused rows keep the incumbent.
     Frozen,
     /// Lab, exact gfx1151 owned route: the frozen eager warm token of a bucket (committed normally). It
     /// resolves every lazily built module and scratch the plan sink needs before the first owned collection
@@ -803,11 +803,11 @@ impl DecodeServe {
         logits: &mut Vec<f32>,
         why: EagerReason,
     ) -> Result<(), String> {
-        // C1: the admitted frozen body on the eager branch (opt-in until the
-        // ABBA + KLD gate promotes it; refused rows keep the stock body, the
-        // fail-closed default, and a frozen error propagates, never falls
-        // back mid-step onto partially advanced state).
-        if frozen_eager_enabled() && admit_row(bundle, gpu).is_ok() {
+        // C1: the admitted frozen body on the eager branch (product default
+        // on exact gfx1100; refused rows keep the stock body, the fail-closed
+        // default, and a frozen error propagates, never falls back mid-step
+        // onto partially advanced state).
+        if frozen_eager_enabled(gpu) && admit_row(bundle, gpu).is_ok() {
             crate::decode_step::forward_decode_frozen(bundle, gpu, token_id, pos, logits)?;
             self.announce("eager-frozen (admitted row)");
             self.counts.eager += 1;
@@ -1031,12 +1031,22 @@ impl DecodeServe {
 
 /// The static admitted row: everything but the per-step flags and the
 /// foreign-capture state.
-/// C1 lever: `HIPFIRE_INK_FROZEN_EAGER=1` runs the admitted frozen body on
-/// the eager branch instead of the stock blocked decode. Opt-in until the
-/// ABBA + KLD gate promotes it to the default; unset keeps the incumbent.
-fn frozen_eager_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("HIPFIRE_INK_FROZEN_EAGER").as_deref() == Ok("1"))
+/// C1 lever: the admitted frozen body on the eager branch instead of the
+/// stock blocked decode. Product default on exact gfx1100 (the same
+/// admission shape as the EXPERT-M1 twins); `HIPFIRE_INK_FROZEN_EAGER=1`
+/// forces it on wherever a row is admitted (bring-up on the other cards),
+/// `=0` kills it everywhere. Unset keeps the product default. Refused rows
+/// keep the stock body — the fail-closed default — on every arch.
+fn frozen_eager_enabled(gpu: &Gpu) -> bool {
+    static OPT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match OPT.get_or_init(|| match std::env::var("HIPFIRE_INK_FROZEN_EAGER").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    }) {
+        Some(on) => *on,
+        None => gpu.arch_caps.is_gfx1100(),
+    }
 }
 
 pub fn admit_row(bundle: &Inkling2Bundle, gpu: &Gpu) -> Result<(), String> {
