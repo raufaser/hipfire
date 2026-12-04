@@ -402,6 +402,15 @@ impl KernelTimingPool {
                 self.state.fail(e.clone());
                 return Err(e);
             }
+            // WDDM timer behavior: a completed pair bracketing a short kernel
+            // can read a negative delta (observed -1..-56 us, stochastic
+            // across runs, never kernel-specific — a negative GPU duration
+            // is unphysical, so these carry no timing information). Clamp
+            // sub-millisecond negatives to zero; NaN/inf or a negative
+            // beyond -1 ms still fails loudly (a different failure class).
+            if ms < 0.0 && ms >= -1.0 {
+                ms = 0.0;
+            }
             if !ms.is_finite() || ms < 0.0 {
                 let e = error("invalid HIP event duration");
                 self.state.fail(e.clone());

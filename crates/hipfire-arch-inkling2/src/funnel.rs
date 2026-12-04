@@ -23,8 +23,10 @@ static ARENA_ALLOC_NS: AtomicU64 = AtomicU64::new(0);
 static ARENA_ALLOC_N: AtomicU64 = AtomicU64::new(0);
 static ARENA_FREE_NS: AtomicU64 = AtomicU64::new(0);
 static ARENA_FREE_N: AtomicU64 = AtomicU64::new(0);
-static ROWMAPS_NS: AtomicU64 = AtomicU64::new(0);
-static ROWMAPS_N: AtomicU64 = AtomicU64::new(0);
+static ROWMAPS_UP_NS: AtomicU64 = AtomicU64::new(0);
+static ROWMAPS_UP_N: AtomicU64 = AtomicU64::new(0);
+static ROWMAPS_FREE_NS: AtomicU64 = AtomicU64::new(0);
+static ROWMAPS_FREE_N: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the funnel is armed. Reads the env once per process.
 pub fn on() -> bool {
@@ -58,9 +60,16 @@ pub fn arena_free<R>(f: impl FnOnce() -> R) -> R {
     time_into(&ARENA_FREE_NS, &ARENA_FREE_N, f)
 }
 
-/// Host time of one one-row `RowMaps` upload plus its free.
-pub fn rowmaps<R>(f: impl FnOnce() -> R) -> R {
-    time_into(&ROWMAPS_NS, &ROWMAPS_N, f)
+/// Host time of one one-row `RowMaps` upload (the H2D side only).
+pub fn rowmaps_up<R>(f: impl FnOnce() -> R) -> R {
+    time_into(&ROWMAPS_UP_NS, &ROWMAPS_UP_N, f)
+}
+
+/// Host time of one one-row `RowMaps` free (includes any device sync the
+/// free itself forces — reported separately from the upload for exactly
+/// this reason).
+pub fn rowmaps_free<R>(f: impl FnOnce() -> R) -> R {
+    time_into(&ROWMAPS_FREE_NS, &ROWMAPS_FREE_N, f)
 }
 
 /// Zero every accumulator (a fresh step starts from a clean table).
@@ -70,8 +79,10 @@ pub fn reset() {
         &ARENA_ALLOC_N,
         &ARENA_FREE_NS,
         &ARENA_FREE_N,
-        &ROWMAPS_NS,
-        &ROWMAPS_N,
+        &ROWMAPS_UP_NS,
+        &ROWMAPS_UP_N,
+        &ROWMAPS_FREE_NS,
+        &ROWMAPS_FREE_N,
     ] {
         c.store(0, Ordering::Relaxed);
     }
@@ -104,8 +115,13 @@ pub fn report() {
         }
     );
     eprintln!(
-        "[inkling2 funnel] rowmaps     : {:>10.1} us / {:>5} ops",
-        load(&ROWMAPS_NS) as f64 / 1e3,
-        load(&ROWMAPS_N)
+        "[inkling2 funnel] rowmaps up   : {:>10.1} us / {:>5} ops",
+        load(&ROWMAPS_UP_NS) as f64 / 1e3,
+        load(&ROWMAPS_UP_N)
+    );
+    eprintln!(
+        "[inkling2 funnel] rowmaps free : {:>10.1} us / {:>5} ops (includes any free-forced device sync)",
+        load(&ROWMAPS_FREE_NS) as f64 / 1e3,
+        load(&ROWMAPS_FREE_N)
     );
 }

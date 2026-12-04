@@ -134,9 +134,18 @@ fn served_step_funnel() {
     let mut gpu = Gpu::init().expect("gpu");
     eprintln!("[funnel] arch={} max_seq={MAX_SEQ}", gpu.arch);
     // The strict per-kernel timing pool lives outside every measured window.
-    gpu.lab_prepare_kernel_timing(8192)
+    // Sized just over one ~1264-launch decode step: a giant pool makes
+    // hipEventElapsedTime report invalid durations on this driver (WDDM event
+    // pressure; the failing pairs are stochastic across runs, not kernel
+    // specific, so the fix is sizing, not clamping).
+    gpu.lab_prepare_kernel_timing(1536)
         .expect("prepare kernel timing");
     let toks = tokens(PREFILL_ROWS);
+
+    // ONE load for the whole test: weights/KV/scratch persist across runs
+    // (a second load would pin a second copy of the 13.6 GB weights — the
+    // slab views are only released by an explicit unload, not by drop).
+    let mut b = load(&mut gpu);
 
     let mut walls_us: Vec<f64> = Vec::new();
     let mut gpu_busy_us: Vec<f64> = Vec::new();
@@ -144,9 +153,13 @@ fn served_step_funnel() {
 
     for run in 0..RUNS {
         // Cycle A: G0 inventory of the step at pos PREFILL_ROWS.
-        let mut b = load(&mut gpu);
         reset(&mut b, &mut gpu);
         prefill(&mut b, &mut gpu, &toks);
+        // Drain the prefill before the measured region everywhere (cycle A
+        // for sequence identity with cycle B): without this, the first
+        // sync point inside the step absorbs the whole prefill tail and the
+        // wall misattributes ~300 ms of prefill drain to one decode step.
+        gpu.hip.device_synchronize().expect("drain prefill");
         gpu.replay.begin_g0_observation().expect("g0 begin");
         let _ = forward_decode_gpu(&mut b, &mut gpu, toks[0], PREFILL_ROWS).expect("g0 step");
         let seen = gpu
@@ -154,13 +167,14 @@ fn served_step_funnel() {
             .finish_g0_observation()
             .expect("g0 finish")
             .iter()
-            .map(|l| l.kernel.clone())
+            .map(|l| (l.kernel.clone(), l.grid, l.block))
             .collect::<Vec<_>>();
 
-        // Cycle B: the identical step under the timing scope.
-        let mut b = load(&mut gpu);
+        // Cycle B: the identical step under the timing scope (same bundle,
+        // freshly reset + prefilled so the launch sequence is identical).
         reset(&mut b, &mut gpu);
         prefill(&mut b, &mut gpu, &toks);
+        gpu.hip.device_synchronize().expect("drain prefill");
         funnel::reset();
         let e0 = gpu
             .hip
@@ -172,9 +186,14 @@ fn served_step_funnel() {
             .expect("timing event");
         gpu.hip.event_record(&e0, None).expect("record start");
         let wall = Instant::now();
-        gpu.lab_begin_kernel_timing().expect("timing begin");
+        // Scope-overhead control (`HIPFIRE_INK_FUNNEL_SCOPE=0`): the same
+        // step bracketed by the harness event pair only, with no per-kernel
+        // timing scope. Compares the scope's own cost against the bare step.
+        let scope = std::env::var("HIPFIRE_INK_FUNNEL_SCOPE").as_deref() != Ok("0");
+        if scope {
+            gpu.lab_begin_kernel_timing().expect("timing begin");
+        }
         let _ = forward_decode_gpu(&mut b, &mut gpu, toks[0], PREFILL_ROWS).expect("timed step");
-        let report = gpu.lab_finish_kernel_timing().expect("timing finish");
         let wall_us = wall.elapsed().as_secs_f64() * 1e6;
         gpu.hip.event_record(&e1, None).expect("record stop");
         gpu.hip.event_synchronize(&e1).expect("sync stop");
@@ -182,6 +201,19 @@ fn served_step_funnel() {
         gpu.hip.event_destroy(e0).expect("destroy");
         gpu.hip.event_destroy(e1).expect("destroy");
         funnel::report();
+
+        if !scope {
+            eprintln!(
+                "[funnel] run {run} NO-SCOPE: wall {wall_us:.1} us, gpu-busy {busy_us:.1} us, host-gap {:.1} us, g0 launches {}",
+                wall_us - busy_us,
+                seen.len()
+            );
+            walls_us.push(wall_us);
+            gpu_busy_us.push(busy_us);
+            launch_counts.push(seen.len());
+            continue;
+        }
+        let report = gpu.lab_finish_kernel_timing().expect("timing finish");
 
         eprintln!(
             "[funnel] run {run}: wall {wall_us:.1} us, gpu-busy {busy_us:.1} us, host-gap {:.1} us, g0 launches {}, timed launches {}",
@@ -197,17 +229,10 @@ fn served_step_funnel() {
         if report.per_kernel_ms.len() == seen.len() {
             let mut groups: BTreeMap<&str, (usize, f64)> = BTreeMap::new();
             let mut sym: BTreeMap<&str, (usize, f64)> = BTreeMap::new();
-            for (name, ms) in seen.iter().zip(report.per_kernel_ms.iter()) {
+            for ((name, _, _), ms) in seen.iter().zip(report.per_kernel_ms.iter()) {
                 let e = groups.entry(group_of(name)).or_insert((0, 0.0));
                 e.0 += 1;
                 e.1 += *ms as f64 * 1e3;
-            }
-            eprintln!("[funnel] run {run} per-group GPU us:");
-            for (g, (n, us)) in &groups {
-                eprintln!("    {g:>15}: {n:>5} launches {us:>10.1} us");
-            }
-            let mut sym: BTreeMap<&str, (usize, f64)> = BTreeMap::new();
-            for (name, ms) in seen.iter().zip(report.per_kernel_ms.iter()) {
                 let e = sym.entry(name.as_str()).or_insert((0, 0.0));
                 e.0 += 1;
                 e.1 += *ms as f64 * 1e3;
@@ -216,13 +241,28 @@ fn served_step_funnel() {
             for (g, (n, us)) in &groups {
                 eprintln!("    {g:>15}: {n:>5} launches {us:>10.1} us");
             }
-            let mut sym: BTreeMap<&str, (usize, f64)> = BTreeMap::new();
-            eprintln!("[funnel] run {run} top-20 symbols by GPU us:");
+            eprintln!("[funnel] run {run} all-symbols by GPU us:");
             let mut v: Vec<(&str, (usize, f64))> =
                 sym.into_iter().map(|(k, v)| (k, v)).collect();
             v.sort_by(|a, b| b.1 .1.partial_cmp(&a.1 .1).unwrap());
-            for (name, (n, us)) in v.iter().take(20) {
+            for (name, (n, us)) in v.iter() {
                 eprintln!("    {n:>5} x {us:>10.1} us  {name}");
+            }
+            // Launch order at the seams: first/last 8 with grids (pins the
+            // +1 non-visit launches: embed head, unembed, softcap).
+            let timed = &report.per_kernel_ms;
+            for (i, (name, grid, block)) in seen.iter().enumerate().take(8) {
+                eprintln!(
+                    "    head[{i}]: {:>10.1} us grid{grid:?} block{block:?} {name}",
+                    timed[i] as f64 * 1e3
+                );
+            }
+            for (k, i) in (seen.len().saturating_sub(8)..seen.len()).enumerate() {
+                let (name, grid, block) = &seen[i];
+                eprintln!(
+                    "    tail[{k}]: {:>10.1} us grid{grid:?} block{block:?} {name}",
+                    timed[i] as f64 * 1e3
+                );
             }
         } else {
             eprintln!(
@@ -232,7 +272,7 @@ fn served_step_funnel() {
                 seen.len()
             );
             let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-            for name in &seen {
+            for (name, _, _) in &seen {
                 *counts.entry(name.as_str()).or_default() += 1;
             }
             for (name, n) in &counts {

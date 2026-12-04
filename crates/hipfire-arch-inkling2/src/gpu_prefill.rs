@@ -1330,7 +1330,7 @@ fn prefill_blocks(
         // A one-row blocked call (decode) attends through the decode kernels.
         // Funnel: host time of the one-row RowMaps upload (`HIPFIRE_INK_FUNNEL=1`).
         let row_maps = if take == 1 && mode.blocked_attn {
-            Some(crate::funnel::rowmaps(|| RowMaps::upload(gpu, gs, p))?)
+            Some(crate::funnel::rowmaps_up(|| RowMaps::upload(gpu, gs, p))?)
         } else {
             None
         };
@@ -1368,7 +1368,7 @@ fn prefill_blocks(
         }
         o.free(gpu);
         if let Some(m) = row_maps {
-            crate::funnel::rowmaps(|| m.free(gpu));
+            crate::funnel::rowmaps_free(|| m.free(gpu));
         }
         let heads = r?;
         match logits {
