@@ -1328,8 +1328,9 @@ fn prefill_blocks(
             }
         };
         // A one-row blocked call (decode) attends through the decode kernels.
+        // Funnel: host time of the one-row RowMaps upload (`HIPFIRE_INK_FUNNEL=1`).
         let row_maps = if take == 1 && mode.blocked_attn {
-            Some(RowMaps::upload(gpu, gs, p)?)
+            Some(crate::funnel::rowmaps(|| RowMaps::upload(gpu, gs, p))?)
         } else {
             None
         };
@@ -1367,7 +1368,7 @@ fn prefill_blocks(
         }
         o.free(gpu);
         if let Some(m) = row_maps {
-            m.free(gpu);
+            crate::funnel::rowmaps(|| m.free(gpu));
         }
         let heads = r?;
         match logits {
@@ -1459,6 +1460,9 @@ impl Arena {
         dtype: DType,
         what: &str,
     ) -> Result<T, String> {
+        // Funnel: host time of the stock eager decode's real HIP allocs
+        // (`HIPFIRE_INK_FUNNEL=1`; one cached flag load when off; the frozen
+        // body's slab carve takes no HIP call and is not timed).
         let t = match self.bump.as_mut() {
             Some(b) => {
                 let bytes = shape.iter().product::<usize>() * dtype.size();
@@ -1479,9 +1483,10 @@ impl Arena {
                 b.high = b.high.max(b.off);
                 t
             }
-            None => gpu
-                .alloc_tensor(shape, dtype)
-                .map_err(|e| format!("inkling2 prefill: alloc {what}: {e:?}"))?,
+            None => crate::funnel::arena_alloc(|| {
+                gpu.alloc_tensor(shape, dtype)
+                    .map_err(|e| format!("inkling2 prefill: alloc {what}: {e:?}"))
+            })?,
         };
         self.ts.push(Some(t));
         Ok(T(self.ts.len() - 1))
@@ -1505,11 +1510,13 @@ impl Arena {
     }
     /// Frees every owned slot; borrowed views (scratch views) are dropped only.
     fn free(self, gpu: &mut Gpu) {
-        for t in self.ts.into_iter().flatten() {
-            if !t.buf.is_borrowed() {
-                let _ = gpu.free_tensor(t);
+        crate::funnel::arena_free(|| {
+            for t in self.ts.into_iter().flatten() {
+                if !t.buf.is_borrowed() {
+                    let _ = gpu.free_tensor(t);
+                }
             }
-        }
+        })
     }
 }
 

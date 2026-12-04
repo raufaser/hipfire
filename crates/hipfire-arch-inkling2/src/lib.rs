@@ -21,6 +21,7 @@ pub mod dflash2_body;
 pub mod dspark_body;
 pub mod dspark_weights;
 pub mod forward;
+pub mod funnel;
 pub mod gpu;
 pub mod gpu_forward;
 pub mod gpu_prefill;
